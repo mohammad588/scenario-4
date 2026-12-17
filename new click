@@ -1,0 +1,281 @@
+/*
+  EMG click channel - Arduino Leonardo
+  MPHY0010 Scenario 4 "Regaining Control"
+
+  Input : A0 = smoothed EMG envelope from the v0.4 channel
+          (INA129 -> HPF -> x101 -> full-wave -> 47 ms RC -> x5.7 -> 1k/D3 clamp -> 10k/10k divider)
+          Expected: rest ~5-10 counts, bench 1 mV test ~376 counts, real clench ~150-400 counts.
+  Output: left mouse button over USB (Mouse library).
+
+  Wiring (besides the EMG channel):
+    - Pin 2 = ENABLE. Put a jumper/switch from pin 2 to GND to ENABLE the mouse.
+      With pin 2 open the sketch still runs, plots and calibrates, but never touches the mouse.
+      -> Always keep it open when uploading new code.
+    - Built-in LED (pin 13): blinks during calibration, on while "pressed".
+
+  Serial (115200 baud):
+    - Open the Serial Plotter to see EMG / ON / OFF / STATE live.
+    - Send 'c' to recalibrate, 'p' to print the current thresholds.
+
+  Behaviour:
+    1. Calibration at start-up: 3 s relaxed, then 3 s firm clench.
+    2. Two thresholds (hysteresis): ON = rest + 40 % of span, OFF = rest + 20 % of span.
+    3. State machine RELEASED <-> PRESSED, each change needs the condition to hold for 30 ms.
+    4. 150 ms refractory period after a release so one contraction cannot give two clicks.
+*/
+
+#include <Mouse.h>
+
+// ---------------- pins ----------------
+const uint8_t EMG_PIN    = A0;
+const uint8_t ENABLE_PIN = 2;            // to GND = mouse enabled
+const uint8_t LED_PIN    = LED_BUILTIN;
+
+// ---------------- behaviour ----------------
+// 1 = HOLD mode: button is held down for as long as the muscle is on (allows dragging)
+// 0 = CLICK mode: one click per contraction
+#define HOLD_MODE 1
+
+const unsigned long SAMPLE_US     = 5000;   // 200 Hz sampling
+const unsigned long DEBOUNCE_MS   = 30;     // condition must hold this long
+const unsigned long REFRACTORY_MS = 150;    // dead time after a release
+const float ON_FRAC  = 0.40;                // ON  threshold as fraction of (clench - rest)
+const float OFF_FRAC = 0.20;                // OFF threshold as fraction of (clench - rest)
+const int   MIN_ON_ABOVE_REST_NOISE = 10;   // ON must sit at least this far above the rest noise ceiling
+const float REST_NOISE_SD = 3.0;            // rest noise ceiling = rest mean + 3 standard deviations
+const float MAX_ON_FRAC   = 0.70;           // if ON ends up above 70 % of span, rest is too noisy -> reject
+const int   REST_WARN     = 100;            // rest above this (0.49 V) = not relaxed / interference -> warn
+
+const unsigned long CAL_REST_MS   = 3000;
+const unsigned long CAL_CLENCH_MS = 3000;
+const unsigned long CAL_SETTLE_MS = 700;    // ignore the start of the clench window (envelope rising)
+const int   MIN_SPAN       = 40;            // counts; smaller span = calibration rejected
+const int   DEFAULT_REST   = 8;             // fallback values from the v0.4 model
+const int   DEFAULT_CLENCH = 235;
+
+const uint8_t PLOT_DIVIDER = 4;             // print every 4th sample -> 50 Hz on the plotter
+
+// ---------------- state ----------------
+enum State { RELEASED, PRESSED };
+State state = RELEASED;
+
+int restLevel   = DEFAULT_REST;
+int clenchLevel = DEFAULT_CLENCH;
+int onThr, offThr;
+
+bool          condActive  = false;   // threshold condition currently being timed
+unsigned long condStart   = 0;
+unsigned long lastRelease = 0;
+bool          mouseDown   = false;   // our record of the HID button state
+unsigned long nextSampleUs = 0;
+uint8_t       plotCount   = 0;
+
+// ---------------- helpers ----------------
+int readEMG() {
+  // Average 4 conversions (~0.45 ms) to knock down ADC noise.
+  long sum = 0;
+  for (uint8_t i = 0; i < 4; i++) sum += analogRead(EMG_PIN);
+  return (int)(sum / 4);
+}
+
+bool mouseEnabled() {
+  return digitalRead(ENABLE_PIN) == LOW;
+}
+
+void releaseMouseIfDown() {
+  if (mouseDown) {
+    Mouse.release(MOUSE_LEFT);
+    mouseDown = false;
+  }
+}
+
+// Works out ON/OFF from rest, clench and the rest noise ceiling.
+// Returns false if ON would be too close to the clench level to be reachable.
+bool computeThresholds(int rest, int clench, int restNoise, int &on, int &off) {
+  int span = clench - rest;
+  on  = rest + (int)(ON_FRAC  * span + 0.5);
+  off = rest + (int)(OFF_FRAC * span + 0.5);
+  if (on < restNoise + MIN_ON_ABOVE_REST_NOISE) on = restNoise + MIN_ON_ABOVE_REST_NOISE;
+  if (off >= on) off = on - 5;                      // always keep some hysteresis
+  if (off <= rest) off = rest + 1;
+  return on <= rest + (int)(MAX_ON_FRAC * span);
+}
+
+void printThresholds() {
+  Serial.print(F("rest="));     Serial.print(restLevel);
+  Serial.print(F(" clench="));  Serial.print(clenchLevel);
+  Serial.print(F(" ON="));      Serial.print(onThr);
+  Serial.print(F(" OFF="));     Serial.print(offThr);
+  Serial.print(F(" mode="));    Serial.println(HOLD_MODE ? F("HOLD") : F("CLICK"));
+}
+
+// Average A0 over a window; optionally skip the first part and report the noise ceiling
+// (mean + 3 standard deviations). Unlike the single highest reading, one spike barely moves it.
+int measureWindow(unsigned long durationMs, unsigned long skipMs, int *noiseOut) {
+  unsigned long t0 = millis();
+  unsigned long nextBlink = t0;
+  long sum = 0;
+  float sumSq = 0;
+  long n = 0;
+  while (millis() - t0 < durationMs) {
+    unsigned long now = millis();
+    if (now >= nextBlink) {                       // fast blink = measuring
+      digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+      nextBlink = now + 100;
+    }
+    int v = readEMG();
+    if (now - t0 >= skipMs) {
+      sum += v;
+      sumSq += (float)v * v;
+      n++;
+    }
+    delay(5);
+  }
+  digitalWrite(LED_PIN, LOW);
+  if (n == 0) { if (noiseOut) *noiseOut = 0; return 0; }
+  float mean = (float)sum / n;
+  float var = sumSq / n - mean * mean;
+  float sd = var > 0 ? sqrt(var) : 0;
+  if (noiseOut) *noiseOut = (int)(mean + REST_NOISE_SD * sd + 0.5);
+  return (int)(mean + 0.5);
+}
+
+void countdown(const __FlashStringHelper *msg) {
+  Serial.println(msg);
+  for (int i = 3; i > 0; i--) {
+    Serial.print(i); Serial.println(F("..."));
+    digitalWrite(LED_PIN, HIGH); delay(150);
+    digitalWrite(LED_PIN, LOW);  delay(850);
+  }
+}
+
+void calibrate() {
+  releaseMouseIfDown();
+  state = RELEASED;
+  condActive = false;
+
+  Serial.println(F("\n=== CALIBRATION ==="));
+  countdown(F("RELAX the muscle and keep still."));
+  int restNoise = 0;
+  int rest = measureWindow(CAL_REST_MS, 0, &restNoise);
+  Serial.print(F("rest average = ")); Serial.print(rest);
+  Serial.print(F(", rest noise ceiling = "));  Serial.println(restNoise);
+  if (rest > REST_WARN)
+    Serial.println(F("WARNING: rest is high - not relaxed, mains interference, or an electrode is loose."));
+
+  countdown(F("Now CLENCH firmly (comfortable, not maximum) and hold."));
+  int clench = measureWindow(CAL_CLENCH_MS, CAL_SETTLE_MS, NULL);
+  Serial.print(F("clench average = ")); Serial.println(clench);
+  Serial.println(F("Relax."));
+
+  int on, off;
+  if (clench - rest < MIN_SPAN) {
+    Serial.println(F("REJECTED: clench is not clearly above rest (check power, electrodes, wiring)."));
+  } else if (!computeThresholds(rest, clench, restNoise, on, off)) {
+    Serial.println(F("REJECTED: rest is too noisy - the ON level would be above what the clench reaches."));
+    Serial.println(F("Keep completely still during the rest phase, check the electrodes, then send 'c'."));
+  } else {
+    restLevel = rest;
+    clenchLevel = clench;
+    onThr = on;
+    offThr = off;
+    Serial.println(F("Calibration OK."));
+  }
+  printThresholds();   // a rejected calibration keeps the previous (or default) thresholds
+
+  lastRelease = millis();   // short refractory straight after calibration
+  delay(500);               // let the envelope fall after the clench
+}
+
+void enterPressed(unsigned long now) {
+  state = PRESSED;
+  digitalWrite(LED_PIN, HIGH);
+  if (!mouseEnabled()) return;
+#if HOLD_MODE
+  Mouse.press(MOUSE_LEFT);
+  mouseDown = true;
+#else
+  Mouse.click(MOUSE_LEFT);
+#endif
+}
+
+void enterReleased(unsigned long now) {
+  state = RELEASED;
+  lastRelease = now;
+  digitalWrite(LED_PIN, LOW);
+  releaseMouseIfDown();
+}
+
+void updateStateMachine(int v, unsigned long now) {
+  bool cond;
+  if (state == RELEASED) {
+    cond = (v > onThr) && (now - lastRelease >= REFRACTORY_MS);
+  } else {
+    cond = (v < offThr);
+  }
+
+  if (!cond) {
+    condActive = false;
+    return;
+  }
+  if (!condActive) {
+    condActive = true;
+    condStart = now;
+    return;
+  }
+  if (now - condStart >= DEBOUNCE_MS) {
+    condActive = false;
+    if (state == RELEASED) enterPressed(now);
+    else                   enterReleased(now);
+  }
+}
+
+void handleSerial() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == 'c' || ch == 'C') {
+      calibrate();
+      nextSampleUs = micros();   // don't try to "catch up" on samples missed during calibration
+    }
+    else if (ch == 'p' || ch == 'P') printThresholds();
+  }
+}
+
+// ---------------- main ----------------
+void setup() {
+  pinMode(ENABLE_PIN, INPUT_PULLUP);
+  pinMode(LED_PIN, OUTPUT);
+  Serial.begin(115200);
+
+  // Leonardo: wait up to 3 s for the Serial Monitor, but don't hang without it.
+  unsigned long t0 = millis();
+  while (!Serial && millis() - t0 < 3000) { }
+
+  Mouse.begin();
+  computeThresholds(DEFAULT_REST, DEFAULT_CLENCH, DEFAULT_REST, onThr, offThr);
+  calibrate();
+  nextSampleUs = micros();
+}
+
+void loop() {
+  handleSerial();
+
+  // Safety: if the enable jumper is removed, let go of the button immediately.
+  if (!mouseEnabled()) releaseMouseIfDown();
+
+  unsigned long nowUs = micros();
+  if ((long)(nowUs - nextSampleUs) < 0) return;   // not time for the next sample yet
+  nextSampleUs += SAMPLE_US;
+
+  unsigned long now = millis();
+  int v = readEMG();
+  updateStateMachine(v, now);
+
+  if (++plotCount >= PLOT_DIVIDER) {
+    plotCount = 0;
+    Serial.print(F("EMG:"));     Serial.print(v);
+    Serial.print(F(",ON:"));     Serial.print(onThr);
+    Serial.print(F(",OFF:"));    Serial.print(offThr);
+    Serial.print(F(",STATE:"));  Serial.println(state == PRESSED ? clenchLevel : 0);
+  }
+}
