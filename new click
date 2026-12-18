@@ -32,6 +32,7 @@ const uint8_t ENABLE_PIN = 2;            // to GND = mouse enabled
 const uint8_t LED_PIN    = LED_BUILTIN;
 
 // ---------------- behaviour ----------------
+// Settings: timing, threshold sizes and calibration limits.
 // 1 = HOLD mode: button is held down for as long as the muscle is on (allows dragging)
 // 0 = CLICK mode: one click per contraction
 #define HOLD_MODE 1
@@ -56,6 +57,7 @@ const int   DEFAULT_CLENCH = 235;
 const uint8_t PLOT_DIVIDER = 4;             // print every 4th sample -> 50 Hz on the plotter
 
 // ---------------- state ----------------
+// Variables that remember what the program is doing right now.
 enum State { RELEASED, PRESSED };
 State state = RELEASED;
 
@@ -71,6 +73,7 @@ unsigned long nextSampleUs = 0;
 uint8_t       plotCount   = 0;
 
 // ---------------- helpers ----------------
+// Reads the EMG signal (average of 4 readings).
 int readEMG() {
   // Average 4 conversions (~0.45 ms) to knock down ADC noise.
   long sum = 0;
@@ -78,10 +81,12 @@ int readEMG() {
   return (int)(sum / 4);
 }
 
+// Checks the safety switch: true if pin 2 is connected to GND.
 bool mouseEnabled() {
   return digitalRead(ENABLE_PIN) == LOW;
 }
 
+// Lets go of the mouse button if it is held down.
 void releaseMouseIfDown() {
   if (mouseDown) {
     Mouse.release(MOUSE_LEFT);
@@ -101,6 +106,7 @@ bool computeThresholds(int rest, int clench, int restNoise, int &on, int &off) {
   return on <= rest + (int)(MAX_ON_FRAC * span);
 }
 
+// Prints the current settings to the Serial Monitor.
 void printThresholds() {
   Serial.print(F("rest="));     Serial.print(restLevel);
   Serial.print(F(" clench="));  Serial.print(clenchLevel);
@@ -140,6 +146,7 @@ int measureWindow(unsigned long durationMs, unsigned long skipMs, int *noiseOut)
   return (int)(mean + 0.5);
 }
 
+// Prints a message, then counts down 3, 2, 1.
 void countdown(const __FlashStringHelper *msg) {
   Serial.println(msg);
   for (int i = 3; i > 0; i--) {
@@ -149,12 +156,15 @@ void countdown(const __FlashStringHelper *msg) {
   }
 }
 
+// Calibration: measures the relaxed level, then the clench level,
+// and uses them to set the ON/OFF thresholds.
 void calibrate() {
   releaseMouseIfDown();
   state = RELEASED;
   condActive = false;
 
   Serial.println(F("\n=== CALIBRATION ==="));
+  // Step 1: measure the muscle at rest
   countdown(F("RELAX the muscle and keep still."));
   int restNoise = 0;
   int rest = measureWindow(CAL_REST_MS, 0, &restNoise);
@@ -162,12 +172,14 @@ void calibrate() {
   Serial.print(F(", rest noise ceiling = "));  Serial.println(restNoise);
   if (rest > REST_WARN)
     Serial.println(F("WARNING: rest is high - not relaxed, mains interference, or an electrode is loose."));
-
+  
+  // Step 2: measure the muscle while clenched
   countdown(F("Now CLENCH firmly (comfortable, not maximum) and hold."));
   int clench = measureWindow(CAL_CLENCH_MS, CAL_SETTLE_MS, NULL);
   Serial.print(F("clench average = ")); Serial.println(clench);
   Serial.println(F("Relax."));
 
+  // Step 3: check the results; only save them if they look good
   int on, off;
   if (clench - rest < MIN_SPAN) {
     Serial.println(F("REJECTED: clench is not clearly above rest (check power, electrodes, wiring)."));
@@ -187,6 +199,7 @@ void calibrate() {
   delay(500);               // let the envelope fall after the clench
 }
 
+// Muscle turned on: press (HOLD mode) or click (CLICK mode) the left button.
 void enterPressed(unsigned long now) {
   state = PRESSED;
   digitalWrite(LED_PIN, HIGH);
@@ -199,6 +212,7 @@ void enterPressed(unsigned long now) {
 #endif
 }
 
+// Muscle relaxed: release the left button.
 void enterReleased(unsigned long now) {
   state = RELEASED;
   lastRelease = now;
@@ -206,6 +220,8 @@ void enterReleased(unsigned long now) {
   releaseMouseIfDown();
 }
 
+// Decides when to press or release.
+// Press: signal above ON for 30 ms. Release: signal below OFF for 30 ms.
 void updateStateMachine(int v, unsigned long now) {
   bool cond;
   if (state == RELEASED) {
@@ -214,6 +230,7 @@ void updateStateMachine(int v, unsigned long now) {
     cond = (v < offThr);
   }
 
+  // The condition must stay true for 30 ms before anything changes.
   if (!cond) {
     condActive = false;
     return;
@@ -230,6 +247,7 @@ void updateStateMachine(int v, unsigned long now) {
   }
 }
 
+// Reads keyboard commands from the Serial Monitor: 'c' = recalibrate, 'p' = print.
 void handleSerial() {
   while (Serial.available()) {
     char ch = Serial.read();
@@ -242,6 +260,7 @@ void handleSerial() {
 }
 
 // ---------------- main ----------------
+// Runs once at power-up: set up pins, serial and mouse, then calibrate.
 void setup() {
   pinMode(ENABLE_PIN, INPUT_PULLUP);
   pinMode(LED_PIN, OUTPUT);
@@ -257,12 +276,14 @@ void setup() {
   nextSampleUs = micros();
 }
 
+// Runs forever: read the EMG 200 times a second, update the mouse, send data to the plotter.
 void loop() {
   handleSerial();
 
   // Safety: if the enable jumper is removed, let go of the button immediately.
   if (!mouseEnabled()) releaseMouseIfDown();
 
+  // Wait until it is time for the next sample (every 5 ms).
   unsigned long nowUs = micros();
   if ((long)(nowUs - nextSampleUs) < 0) return;   // not time for the next sample yet
   nextSampleUs += SAMPLE_US;
@@ -271,6 +292,7 @@ void loop() {
   int v = readEMG();
   updateStateMachine(v, now);
 
+  // Send EMG, ON, OFF and STATE to the Serial Plotter.
   if (++plotCount >= PLOT_DIVIDER) {
     plotCount = 0;
     Serial.print(F("EMG:"));     Serial.print(v);
